@@ -1,84 +1,83 @@
-// News-image entry for make.fun's "Sum up 7 December's world news in one
-// image" bounty (news-image-20261207), Node 22, standard library only.
-//
-// The front page is entry.png beside this file: a broadsheet drawn from
-// scratch in this session (PIL) from reporting verified on 7 December
-// 2026 — lead: two Ebola supply drivers killed in an armed attack in
-// eastern Congo, as fighting derails the response to the worst outbreak
-// on record; a Houthi drone hits Riyadh's Faisaliah Tower; Israel kills
-// Hamas military chief Nafiz Subaih in Gaza. Plus the Nigeria toll rising
-// to 80, Lula's surgery and Bolsonaro's return home, Meta blocking 1.5
-// million teen accounts, and an "also today" strip.
-// The program copies that one image to /output/entry.png, checks it
-// against the gate's limits first so a bad picture fails loudly here,
-// and confirms the copy is byte-for-byte the source, because the grader
-// runs the program twice and both runs must write the same bytes.
-//
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for
-// /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Front-page delivery for the 7 December 2026 news image.
+// The image is the entry; this program only carries it to /output,
+// checks it against the competition's gate, and proves the copy
+// is byte-for-byte the file in this directory.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+const ONE_MIB = 1024 * 1024;
+const MAX_PIXELS = 1024;
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const JPEG_MAGIC = [0xff, 0xd8];
 
-const IMAGE = 'entry.png';
-const MAX_BYTES = 1_048_576;
-const MAX_SIDE = 1024;
-
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const source = new URL(`./${IMAGE}`, import.meta.url);
-const target = join(outDir, IMAGE);
-
-const sourceBytes = readFileSync(source);
-const size = readSize(sourceBytes);
-const faults = gateFaults(sourceBytes, size);
-if (faults.length > 0) {
-  for (const fault of faults) console.error(fault);
+function die(reason: string): never {
+  console.error(`main.ts: ${reason}`);
   process.exit(1);
 }
 
-mkdirSync(outDir, { recursive: true });
-copyFileSync(source, target);
-
-const writtenBytes = readFileSync(target);
-if (!writtenBytes.equals(sourceBytes)) {
-  console.error(`mismatch: ${target} is not byte-for-byte ${IMAGE}`);
-  process.exit(1);
-}
-console.log(`wrote ${target} (${writtenBytes.length.toLocaleString('en-US')} bytes, ${size?.width}x${size?.height})`);
-
-/** Every gate limit the picture in `bytes` breaks, one line each. */
-function gateFaults(bytes: Buffer, size: { width: number; height: number } | null): string[] {
-  const faults: string[] = [];
-  if (bytes.length > MAX_BYTES) {
-    faults.push(
-      `too big: ${IMAGE} is ${bytes.length.toLocaleString('en-US')} bytes (max ${MAX_BYTES.toLocaleString('en-US')})`,
-    );
+function pngDimensions(image: Buffer): { width: number; height: number } {
+  // After the 8-byte signature, the IHDR chunk holds the width at
+  // bytes 16..19 and the height at bytes 20..23, both big-endian.
+  if (image.length < 24) die("PNG is too short to hold an IHDR chunk");
+  if (image.toString("ascii", 12, 16) !== "IHDR") die("first PNG chunk is not IHDR");
+  // A whole PNG ends with the IEND chunk: a zero length, the four
+  // letters IEND, and its checksum.
+  const tail = image.subarray(image.length - 12);
+  if (tail.readUInt32BE(0) !== 0 || tail.toString("ascii", 4, 8) !== "IEND") {
+    die("PNG does not end with an IEND chunk");
   }
-  if (size === null) {
-    faults.push(`not a picture: ${IMAGE} is neither a PNG nor a JPEG`);
-  } else if (size.width > MAX_SIDE || size.height > MAX_SIDE) {
-    faults.push(`too wide: ${IMAGE} is ${size.width}x${size.height} (max ${MAX_SIDE}x${MAX_SIDE})`);
-  }
-  return faults;
+  return { width: image.readUInt32BE(16), height: image.readUInt32BE(20) };
 }
 
-/** Width and height from a PNG's IHDR or a JPEG's first frame header. */
-function readSize(b: Buffer): { width: number; height: number } | null {
-  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (b.length >= 24 && pngMagic.every((v, i) => b[i] === v)) {
-    return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
-  }
-  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return null;
-  let at = 2;
-  while (at + 9 < b.length) {
-    if (b[at] !== 0xff) return null;
-    const marker = b[at + 1];
-    if (marker === 0xd9 || marker === 0xda) return null;
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      return { height: b.readUInt16BE(at + 5), width: b.readUInt16BE(at + 7) };
+function jpegDimensions(image: Buffer): { width: number; height: number } {
+  // Walk the markers after SOI until a start-of-frame marker carries
+  // the size: precision (1 byte), height (2), width (2).
+  let cursor = 2;
+  while (cursor + 9 <= image.length) {
+    if (image[cursor] !== 0xff) die("JPEG marker does not start with 0xFF");
+    const marker = image[cursor + 1];
+    if (marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+      cursor += 2;
+      continue;
     }
-    at += 2 + b.readUInt16BE(at + 2);
+    const segment = image.readUInt16BE(cursor + 2);
+    if (segment < 2) die("JPEG segment length is invalid");
+    const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isFrame) {
+      return { width: image.readUInt16BE(cursor + 7), height: image.readUInt16BE(cursor + 5) };
+    }
+    cursor += 2 + segment;
   }
-  return null;
+  die("JPEG has no start-of-frame marker");
 }
+
+function dimensionsOf(image: Buffer): { width: number; height: number; kind: string } {
+  const looksPng = PNG_MAGIC.every((byte, i) => image[i] === byte);
+  if (looksPng) return { ...pngDimensions(image), kind: "PNG" };
+  const looksJpeg = JPEG_MAGIC.every((byte, i) => image[i] === byte);
+  if (looksJpeg) return { ...jpegDimensions(image), kind: "JPEG" };
+  die("image is neither a PNG nor a JPEG");
+}
+
+function main(): void {
+  const folder = dirname(fileURLToPath(import.meta.url));
+  const source = join(folder, "entry.png");
+  if (!existsSync(source)) die(`cannot find ${source}`);
+  const image = readFileSync(source);
+  if (image.length === 0) die("entry.png is empty");
+  if (image.length > ONE_MIB) die(`entry.png is ${image.length} bytes, over the 1 MiB limit`);
+  const { width, height, kind } = dimensionsOf(image);
+  if (width > MAX_PIXELS || height > MAX_PIXELS) {
+    die(`image is ${width}x${height}, over the 1024x1024 limit`);
+  }
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  mkdirSync(outDir, { recursive: true });
+  const target = join(outDir, "entry.png");
+  writeFileSync(target, image);
+  const copied = readFileSync(target);
+  if (!copied.equals(image)) die("copied file differs from entry.png");
+  console.log(`wrote ${target}: ${copied.length} bytes, ${kind} ${width}x${height}`);
+}
+
+main();
